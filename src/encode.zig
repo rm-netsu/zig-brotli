@@ -2246,6 +2246,25 @@ const ClusterOut = struct {
 /// the pair with the smallest entropy penalty. Contexts that receive no
 /// literals map to tree 0. On return `scratch` holds the merged histogram of
 /// final tree k in row `slots[k]`.
+/// Merge cost delta of two histograms: the bit cost of their sum minus
+/// both individual costs. The arithmetic mirrors the original inline loop
+/// term for term (sum order, expression shapes), so the results are
+/// bit-identical and every tie decision is preserved.
+fn ctxPairDelta(a: []const u32, b: []const u32, ca: f64, cb: f64) f64 {
+    var total: u64 = 0;
+    for (a, b) |x, y| total += x + y;
+    const tf: f64 = @floatFromInt(total);
+    var mcost: f64 = 0;
+    for (a, b) |x, y| {
+        const n = x + y;
+        if (n != 0) {
+            const nf: f64 = @floatFromInt(n);
+            mcost += nf * @log2(tf / nf);
+        }
+    }
+    return mcost - ca - cb;
+}
+
 fn clusterContexts(
     src: *const [num_lit_ctx][256]u32, // per-context literal counts for one mode
     max_trees: usize,
@@ -2266,6 +2285,21 @@ fn clusterContexts(
         owner[c] = @intCast(c);
         n_active += 1;
     }
+    // Greedy agglomerative merging with an incrementally maintained delta
+    // matrix instead of a full O(alive^2 x 256) rescan per merge: only the
+    // pairs involving the merged slot change, so their deltas are
+    // recomputed (with the identical arithmetic) and every other pair's
+    // cached value stays valid. The selection scan and its strict
+    // first-minimum-wins tie rule are unchanged, so the merge sequence and
+    // the output are bit-identical to the rescanning version.
+    var delta: [num_lit_ctx][num_lit_ctx]f64 = @splat(@splat(0));
+    for (0..num_lit_ctx) |i| {
+        if (!alive[i]) continue;
+        for (i + 1..num_lit_ctx) |j| {
+            if (!alive[j]) continue;
+            delta[i][j] = ctxPairDelta(&scratch[i], &scratch[j], cost[i], cost[j]);
+        }
+    }
     while (n_active > 1) {
         var bi: usize = num_lit_ctx;
         var bj: usize = num_lit_ctx;
@@ -2276,20 +2310,9 @@ fn clusterContexts(
             var j = i + 1;
             while (j < num_lit_ctx) : (j += 1) {
                 if (!alive[j]) continue;
-                var total: u64 = 0;
-                for (0..256) |s| total += scratch[i][s] + scratch[j][s];
-                const tf: f64 = @floatFromInt(total);
-                var mcost: f64 = 0;
-                for (0..256) |s| {
-                    const n = scratch[i][s] + scratch[j][s];
-                    if (n != 0) {
-                        const nf: f64 = @floatFromInt(n);
-                        mcost += nf * @log2(tf / nf);
-                    }
-                }
-                const delta = mcost - cost[i] - cost[j];
-                if (!found or delta < best) {
-                    best = delta;
+                const d = delta[i][j];
+                if (!found or d < best) {
+                    best = d;
                     bi = i;
                     bj = j;
                     found = true;
@@ -2305,6 +2328,12 @@ fn clusterContexts(
             if (o.* == bj) o.* = @intCast(bi);
         }
         n_active -= 1;
+        for (0..num_lit_ctx) |k| {
+            if (!alive[k] or k == bi) continue;
+            const lo = @min(bi, k);
+            const hi = @max(bi, k);
+            delta[lo][hi] = ctxPairDelta(&scratch[lo], &scratch[hi], cost[lo], cost[hi]);
+        }
     }
     var id_of_slot: [num_lit_ctx]u8 = undefined;
     var next_id: u8 = 0;
@@ -2695,6 +2724,21 @@ fn writeBlockSwitch(
 /// simplified port of ClusterHistograms). Cells with no data keep
 /// `owner = -1`; `scratch` receives the merged histogram of every surviving
 /// representative cell. `src` must hold at most 64 rows.
+fn cellPairDelta(a: []const u32, b: []const u32, ca: f64, cb: f64) f64 {
+    var total: u64 = 0;
+    for (a, b) |x, y| total += x + y;
+    const tf: f64 = @floatFromInt(total);
+    var mcost: f64 = 0;
+    for (a, b) |x, y| {
+        const v = x + y;
+        if (v != 0) {
+            const nf: f64 = @floatFromInt(v);
+            mcost += nf * @log2(tf / nf);
+        }
+    }
+    return mcost - ca - cb;
+}
+
 fn clusterCellHists(
     src: []const []const u32,
     scratch: []u32,
@@ -2716,6 +2760,22 @@ fn clusterCellHists(
         owner[c] = @intCast(c);
         n_active += 1;
     }
+    // Incrementally maintained delta matrix (see clusterContexts): only
+    // the pairs touching the merged slot are recomputed, with the identical
+    // arithmetic, so the merge sequence is bit-identical to the rescan.
+    var delta: [64][64]f64 = @splat(@splat(0));
+    for (0..n) |i| {
+        if (!alive[i]) continue;
+        for (i + 1..n) |j| {
+            if (!alive[j]) continue;
+            delta[i][j] = cellPairDelta(
+                scratch[i * row ..][0..row],
+                scratch[j * row ..][0..row],
+                cost[i],
+                cost[j],
+            );
+        }
+    }
     while (n_active > 1) {
         var bi: usize = n;
         var bj: usize = n;
@@ -2726,22 +2786,9 @@ fn clusterCellHists(
             var j = i + 1;
             while (j < n) : (j += 1) {
                 if (!alive[j]) continue;
-                const si = scratch[i * row ..][0..row];
-                const sj = scratch[j * row ..][0..row];
-                var total: u64 = 0;
-                for (0..row) |s| total += si[s] + sj[s];
-                const tf: f64 = @floatFromInt(total);
-                var mcost: f64 = 0;
-                for (0..row) |s| {
-                    const v = si[s] + sj[s];
-                    if (v != 0) {
-                        const nf: f64 = @floatFromInt(v);
-                        mcost += nf * @log2(tf / nf);
-                    }
-                }
-                const delta = mcost - cost[i] - cost[j];
-                if (!found or delta < best) {
-                    best = delta;
+                const d = delta[i][j];
+                if (!found or d < best) {
+                    best = d;
                     bi = i;
                     bj = j;
                     found = true;
@@ -2759,6 +2806,17 @@ fn clusterCellHists(
             if (o.* == bj) o.* = @intCast(bi);
         }
         n_active -= 1;
+        for (0..n) |k| {
+            if (!alive[k] or k == bi) continue;
+            const lo = @min(bi, k);
+            const hi = @max(bi, k);
+            delta[lo][hi] = cellPairDelta(
+                scratch[lo * row ..][0..row],
+                scratch[hi * row ..][0..row],
+                cost[lo],
+                cost[hi],
+            );
+        }
     }
     return n_active;
 }
